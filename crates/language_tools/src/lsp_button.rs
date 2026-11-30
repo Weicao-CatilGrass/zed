@@ -208,6 +208,40 @@ impl ServerInfo {
     }
 }
 
+/// Tracks which "all servers" buttons should be offered in the menu.
+///
+/// Stopping is always offered while any server entry exists, including servers
+/// that are still being checked, downloaded or started: `stop_all_language_servers`
+/// disables auto-start and shuts down (or cancels) in-flight starts.
+#[derive(Debug, Clone, Copy)]
+struct ToggleAvailability {
+    can_stop_all: bool,
+    can_restart_all: bool,
+}
+
+impl ToggleAvailability {
+    fn new(has_servers_with_health_checks: bool) -> Self {
+        Self {
+            can_stop_all: has_servers_with_health_checks,
+            can_restart_all: !has_servers_with_health_checks,
+        }
+    }
+
+    fn apply(&mut self, status: &BinaryStatus) {
+        match status {
+            BinaryStatus::None => self.can_stop_all = true,
+            BinaryStatus::CheckingForUpdate
+            | BinaryStatus::Downloading
+            | BinaryStatus::Starting
+            | BinaryStatus::Stopping => {
+                self.can_stop_all = true;
+                self.can_restart_all = false;
+            }
+            BinaryStatus::Stopped | BinaryStatus::Failed { .. } => {}
+        }
+    }
+}
+
 impl LanguageServerHealthStatus {
     fn health(&self) -> Option<ServerHealth> {
         self.health.as_ref().map(|(_, health)| *health)
@@ -1168,38 +1202,15 @@ impl LspButton {
                 }
             }
 
-            let mut can_stop_all = !state.language_servers.health_statuses.is_empty();
-            let mut can_restart_all = state.language_servers.health_statuses.is_empty();
+            let mut availability =
+                ToggleAvailability::new(!state.language_servers.health_statuses.is_empty());
             for (server_name, binary_status) in state
                 .language_servers
                 .binary_statuses
                 .iter()
                 .filter(|(name, _)| !servers_with_health_checks.contains(name))
             {
-                match binary_status.status {
-                    BinaryStatus::None => {
-                        can_restart_all = false;
-                        can_stop_all |= true;
-                    }
-                    BinaryStatus::CheckingForUpdate => {
-                        can_restart_all = false;
-                        can_stop_all = false;
-                    }
-                    BinaryStatus::Downloading => {
-                        can_restart_all = false;
-                        can_stop_all = false;
-                    }
-                    BinaryStatus::Starting => {
-                        can_restart_all = false;
-                        can_stop_all = false;
-                    }
-                    BinaryStatus::Stopping => {
-                        can_restart_all = false;
-                        can_stop_all = false;
-                    }
-                    BinaryStatus::Stopped => {}
-                    BinaryStatus::Failed { .. } => {}
-                }
+                availability.apply(&binary_status.status);
 
                 if let Some(worktrees_for_name) = server_names_to_worktrees.get(server_name)
                     && let Some((worktree, server_id)) = worktrees_for_name
@@ -1230,10 +1241,10 @@ impl LspButton {
                 new_lsp_items.extend(worktree_servers.into_iter().map(ServerData::into_lsp_item));
             }
             if !new_lsp_items.is_empty() {
-                if can_stop_all {
+                if availability.can_stop_all {
                     new_lsp_items.push(LspMenuItem::ToggleServersButton { restart: true });
                     new_lsp_items.push(LspMenuItem::ToggleServersButton { restart: false });
-                } else if can_restart_all {
+                } else if availability.can_restart_all {
                     new_lsp_items.push(LspMenuItem::ToggleServersButton { restart: true });
                 }
             }
@@ -1633,6 +1644,52 @@ mod tests {
             state.health_statuses.contains_key(&server_id(2)),
             "the new server's health entry is present",
         );
+    }
+
+    /// The Stop All Servers button must stay available while servers are still
+    /// checking, downloading, starting or stopping, so users don't have to wait
+    /// for every server to finish launching before they can stop them.
+    #[test]
+    fn stop_all_available_while_servers_are_launching() {
+        for status in [
+            BinaryStatus::CheckingForUpdate,
+            BinaryStatus::Downloading,
+            BinaryStatus::Starting,
+            BinaryStatus::Stopping,
+        ] {
+            let mut availability = ToggleAvailability::new(false);
+            availability.apply(&status);
+            assert!(
+                availability.can_stop_all,
+                "stop all must stay available for {status:?}"
+            );
+            assert!(
+                !availability.can_restart_all,
+                "restart all must not be offered while a server is {status:?}"
+            );
+        }
+    }
+
+    /// Once every server has stopped or failed there is nothing to stop, so only
+    /// Restart All Servers is offered.
+    #[test]
+    fn restart_all_offered_when_nothing_is_running() {
+        let mut availability = ToggleAvailability::new(false);
+        availability.apply(&BinaryStatus::Stopped);
+        availability.apply(&BinaryStatus::Failed {
+            error: "boom".into(),
+        });
+        assert!(!availability.can_stop_all);
+        assert!(availability.can_restart_all);
+    }
+
+    /// A server with a health check is known to be running, so Stop All is
+    /// available regardless of its binary status.
+    #[test]
+    fn stop_all_available_with_health_checked_server() {
+        let availability = ToggleAvailability::new(true);
+        assert!(availability.can_stop_all);
+        assert!(!availability.can_restart_all);
     }
 
     #[test]

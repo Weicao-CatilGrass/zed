@@ -13637,13 +13637,13 @@ impl LspStore {
         let Some(local) = self.as_local_mut() else {
             return;
         };
-        // If the language server for this key doesn't match the server id, don't store the
-        // server. Which will cause it to be dropped, killing the process
+        // If the language server for this key doesn't match the server id (or the key was
+        // removed because the server was stopped while launching), don't store it. Returning
+        // causes the reference to be dropped, shutting down its process.
         if local
             .language_server_ids
             .get(&key)
-            .map(|state| state.id != server_id)
-            .unwrap_or(false)
+            .is_none_or(|state| state.id != server_id)
         {
             return;
         }
